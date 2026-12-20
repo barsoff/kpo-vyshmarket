@@ -1,0 +1,115 @@
+services:
+  gateway:
+    build:
+      context: .
+      args:
+        SERVICE: gateway
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
+    depends_on:
+      - orders
+      - payments
+    restart: unless-stopped
+
+  orders:
+    build:
+      context: .
+      args:
+        SERVICE: orders
+    environment:
+      DATABASE_URL: &orders_db postgres://orders_app:orders_local@postgres:5432/orders?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    stop_grace_period: 20s
+    restart: unless-stopped
+
+  payments:
+    build:
+      context: .
+      args:
+        SERVICE: payments
+    environment:
+      DATABASE_URL: &payments_db postgres://payments_app:payments_local@postgres:5432/payments?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    stop_grace_period: 20s
+    restart: unless-stopped
+
+  tests:
+    profiles: [test]
+    build:
+      context: .
+      target: source
+    environment:
+      TEST_ORDERS_DATABASE_URL: *orders_db
+      TEST_PAYMENTS_DATABASE_URL: *payments_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["go", "test", "-count=1", "-v", "./..."]
+
+  postgres:
+    image: postgres:17.9-alpine
+    environment:
+      POSTGRES_USER: market_admin
+      POSTGRES_PASSWORD: market_local
+      POSTGRES_DB: postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./internal/orders/schema.sql:/internal/orders/schema.sql:ro
+      - ./internal/payments/schema.sql:/internal/payments/schema.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "market_admin", "-d", "postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  kafka:
+    image: apache/kafka:4.1.2
+    environment:
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_LOG_RETENTION_MS: "-1"
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          cli=/opt/kafka/bin/kafka-topics.sh
+          topics=$$("$$cli" --bootstrap-server kafka:9092 --list) || exit 1
+          for topic in payment.requested payment.completed payment.dlq; do
+            if ! printf '%s\n' "$$topics" | grep -Fxq "$$topic"; then
+              "$$cli" --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$topic" --partitions 1 --replication-factor 1 || exit 1
+            fi
+          done
+      interval: 10s
+      timeout: 20s
+      retries: 12
+      start_period: 15s
+    stop_grace_period: 20s
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  kafka_data:
